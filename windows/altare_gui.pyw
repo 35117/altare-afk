@@ -40,6 +40,10 @@ CORE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "core", "extract
 if not os.path.exists(CORE):
     CORE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "extract_accounts.py")
 
+EXTRACT_FLAG = "--altare-extract"
+CONSOLE_SNIPPET = ("copy(JSON.stringify({token:localStorage.getItem('manhattan_token'),"
+                   "tenantId:localStorage.getItem('altare_selected_tenant_id')}))")
+
 
 def api(acc, method, path, body=None, raw=False, timeout=20):
     url = (BASE if raw else BASE + "/api/tenants/" + acc["tenantId"] + "/rewards") + path
@@ -639,9 +643,19 @@ class App:
 
     def run_extractor(self, args):
         try:
-            r = subprocess.run([sys.executable, CORE] + args, capture_output=True, text=True, timeout=60)
-            return json.loads(r.stdout or "[]")
-        except Exception:
+            if getattr(sys, "frozen", False):
+                r = subprocess.run([sys.executable, EXTRACT_FLAG] + args,
+                                   capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
+            else:
+                r = subprocess.run([sys.executable, CORE] + args,
+                                   capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
+            found = json.loads(r.stdout or "[]")
+            if r.returncode != 0:
+                print("extractor failed:", r.returncode, (r.stderr or "")[:500])
+                return []
+            return found if isinstance(found, list) else []
+        except Exception as e:
+            print("extractor error:", e)
             return []
 
     def scan_browsers(self):
@@ -652,6 +666,14 @@ class App:
         win.title("粘贴导入")
         win.geometry("620x400")
         ttk.Label(win, text="粘贴任意包含 Token / Tenant ID 的文本，自动解析：").pack(pady=6)
+
+        def copy_snippet():
+            win.clipboard_clear()
+            win.clipboard_append(CONSOLE_SNIPPET)
+            win.update()
+            messagebox.showinfo("Altare AFK", "控制台命令已复制。去浏览器控制台粘贴回车，再把结果粘回来。", parent=win)
+
+        ttk.Button(win, text="复制控制台命令", command=copy_snippet).pack(pady=2)
         text = tk.Text(win, wrap="word")
         text.pack(fill="both", expand=True, padx=10)
 
@@ -738,7 +760,28 @@ class App:
         ttk.Button(win, text="保存", command=save).pack(pady=12)
 
 
+def _run_embedded_extractor(argv):
+    import importlib.util
+    base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+    path = os.path.join(base, "core", "extract_accounts.py")
+    if not os.path.exists(path):
+        path = os.path.join(base, "extract_accounts.py")
+    spec = importlib.util.spec_from_file_location("extract_accounts", path)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["extract_accounts"] = mod
+    spec.loader.exec_module(mod)
+    old = sys.argv
+    sys.argv = argv
+    try:
+        mod.main()
+    finally:
+        sys.argv = old
+
+
 if __name__ == "__main__":
-    root = tk.Tk()
-    App(root)
-    root.mainloop()
+    if getattr(sys, "frozen", False) and len(sys.argv) > 1 and sys.argv[1] == EXTRACT_FLAG:
+        _run_embedded_extractor([sys.argv[0]] + sys.argv[2:])
+    else:
+        root = tk.Tk()
+        App(root)
+        root.mainloop()

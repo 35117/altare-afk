@@ -214,9 +214,11 @@ def icmp_reachable(host):
     try:
         if os.name == "nt":
             cmd = ["ping", "-n", "3", "-w", "1500", host]
+            kw = {"creationflags": subprocess.CREATE_NO_WINDOW}
         else:
             cmd = ["ping", "-c", "3", "-W", "2", host]
-        r = subprocess.run(cmd, capture_output=True, timeout=5)
+            kw = {}
+        r = subprocess.run(cmd, capture_output=True, timeout=5, **kw)
         return r.returncode == 0
     except Exception:
         return False

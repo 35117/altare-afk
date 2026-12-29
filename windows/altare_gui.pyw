@@ -313,7 +313,8 @@ class App:
         self.summary = ttk.Label(top, text="", foreground="#666")
         self.summary.pack(side="left", padx=12)
         ttk.Button(top, text="设置", command=self.open_settings).pack(side="right")
-        ttk.Button(top, text="暂停/继续", command=self.toggle_pause).pack(side="right", padx=4)
+        self.btn_pause = ttk.Button(top, text="暂停", command=self.toggle_pause)
+        self.btn_pause.pack(side="right", padx=4)
 
         bar = ttk.Frame(root, padding=(10, 0))
         bar.pack(fill="x")
@@ -540,7 +541,13 @@ class App:
 
     def tick(self):
         n = sum(1 for a in self.accounts if a.get("enabled", True))
-        self.summary.config(text="%d 个账号启用 · 每 30 秒心跳" % n)
+        if not self._busy:
+            if self.paused:
+                self.summary.config(text="%d 个账号启用 · 已暂停" % n)
+            else:
+                self.summary.config(text="%d 个账号启用 · 每 30 秒心跳" % n)
+        if hasattr(self, "btn_pause"):
+            self.btn_pause.configure(text="继续" if self.paused else "暂停")
         self.root.after(1000, self.tick)
 
     def start_loop(self, acc):
@@ -550,7 +557,7 @@ class App:
         self.events[acc["id"]] = ev
 
         def worker():
-            self.state[acc["id"]] = "待启动"
+            self.state[acc["id"]] = "启动中"
             if len(self.accounts) > 8:
                 try:
                     index = next(i for i, a in enumerate(self.accounts)
@@ -560,6 +567,19 @@ class App:
                     pass
             if ev.is_set():
                 return
+            beats = 0
+            # 先发一记心跳拿到运行状态，资料随后补齐，避免界面长时间停在“待启动”
+            code0, _ = api(acc, "POST", "/afk/heartbeat")
+            if code0 == 200:
+                self.state[acc["id"]] = "运行中"
+                beats = 1
+            elif code0 in (400, 404):
+                c2, _ = api(acc, "POST", "/afk/start", {})
+                if c2 in (200, 409):
+                    self.state[acc["id"]] = "运行中"
+                    beats = 1
+            elif code0 in (401, 403):
+                self.state[acc["id"]] = "凭证失效"
             code, data = api(acc, "GET", "/api/user/me", raw=True)
             if code == 200:
                 user = data.get("user", {}) or {}
@@ -576,12 +596,15 @@ class App:
             c, d = api(acc, "GET", "")
             if c == 200:
                 self.status[acc["id"]] = d
-            beats = 0
+            self.root.after(0, self.render)
             ticks = 0
             cap_reached = False
             while not ev.is_set():
                 acc_now = next((a for a in self.accounts if a["id"] == acc["id"]), acc)
                 if self.paused or not acc_now.get("enabled", True):
+                    if self.state.get(acc_now["id"]) != "已暂停":
+                        self.state[acc_now["id"]] = "已暂停"
+                        self.root.after(0, self.render)
                     time.sleep(5)
                     continue
                 ticks += 1
@@ -625,6 +648,7 @@ class App:
                     self.state[acc_now["id"]] = "凭证失效"
                 else:
                     self.state[acc_now["id"]] = "重试中"
+                self.root.after(0, self.render)
                 if beats % 10 == 0 and beats:
                     c, d = api(acc_now, "GET", "")
                     if c == 200:
@@ -804,7 +828,10 @@ class App:
 
     def toggle_pause(self):
         self.paused = not self.paused
-        messagebox.showinfo("Altare AFK", "已暂停" if self.paused else "已继续")
+        if hasattr(self, "btn_pause"):
+            self.btn_pause.configure(text="继续" if self.paused else "暂停")
+        self.tick()
+        self.render()
 
     def open_settings(self):
         win = tk.Toplevel(self.root)

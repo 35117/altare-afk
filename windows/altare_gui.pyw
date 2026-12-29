@@ -305,6 +305,7 @@ class App:
         self.paused = False
         self._avatar_refs = []
         self._servers_refreshing = False
+        self._busy = False
 
         top = ttk.Frame(root, padding=10)
         top.pack(fill="x")
@@ -316,10 +317,15 @@ class App:
 
         bar = ttk.Frame(root, padding=(10, 0))
         bar.pack(fill="x")
-        ttk.Button(bar, text="扫描浏览器", command=self.scan_browsers).pack(side="left", padx=2)
-        ttk.Button(bar, text="粘贴导入", command=self.paste_import).pack(side="left", padx=2)
-        ttk.Button(bar, text="添加账号", command=self.add_account).pack(side="left", padx=2)
-        ttk.Button(bar, text="刷新", command=self.refresh_all).pack(side="left", padx=2)
+        self.btn_scan = ttk.Button(bar, text="扫描浏览器", command=self.scan_browsers)
+        self.btn_scan.pack(side="left", padx=2)
+        self.btn_paste = ttk.Button(bar, text="粘贴导入", command=self.paste_import)
+        self.btn_paste.pack(side="left", padx=2)
+        self.btn_add = ttk.Button(bar, text="添加账号", command=self.add_account)
+        self.btn_add.pack(side="left", padx=2)
+        self.btn_refresh = ttk.Button(bar, text="刷新", command=self.refresh_all)
+        self.btn_refresh.pack(side="left", padx=2)
+        self._toolbar_buttons = [self.btn_scan, self.btn_paste, self.btn_add, self.btn_refresh]
 
         self.canvas = tk.Canvas(root, highlightthickness=0)
         scroll = ttk.Scrollbar(root, orient="vertical", command=self.canvas.yview)
@@ -339,6 +345,13 @@ class App:
             self.start_server_monitor()
 
     # MARK: - 渲染
+
+    def _set_busy(self, on):
+        self._busy = on
+        st = "disabled" if on else "normal"
+        for b in getattr(self, "_toolbar_buttons", []):
+            b.configure(state=st)
+        self.summary.configure(text="处理中…" if on else "%d 个账号启用 · 每 30 秒心跳" % sum(1 for a in self.accounts if a.get("enabled", True)))
 
     def render(self):
         for w in self.frame.winfo_children():
@@ -560,6 +573,9 @@ class App:
             if c == 200:
                 self.tenants[acc["id"]] = next(
                     (i for i in d.get("items", []) if i.get("id") == acc["tenantId"]), {})
+            c, d = api(acc, "GET", "")
+            if c == 200:
+                self.status[acc["id"]] = d
             beats = 0
             ticks = 0
             cap_reached = False
@@ -661,7 +677,21 @@ class App:
             return []
 
     def scan_browsers(self):
-        self.apply_found(self.run_extractor(["--browsers"]), "浏览器扫描")
+        if self._busy:
+            return
+        self._set_busy(True)
+
+        def work():
+            found = self.run_extractor(["--browsers"])
+            self.root.after(0, lambda: self._finish_import(found, "浏览器扫描"))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _finish_import(self, found, source):
+        try:
+            self.apply_found(found, source)
+        finally:
+            self._set_busy(False)
 
     def paste_import(self):
         win = tk.Toplevel(self.root)
@@ -679,23 +709,48 @@ class App:
         text = tk.Text(win, wrap="word")
         text.pack(fill="both", expand=True, padx=10)
 
-        def go():
-            with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False, encoding="utf-8") as f:
-                f.write(text.get("1.0", "end"))
-                path = f.name
-            found = self.run_extractor(["--text", path])
-            os.unlink(path)
-            win.destroy()
-            self.apply_found(found, "粘贴文本")
+        import_btn = ttk.Button(win, text="一键导入")
+        import_btn.pack(pady=8)
 
-        ttk.Button(win, text="一键导入", command=go).pack(pady=8)
+        def go():
+            if self._busy:
+                return
+            payload = text.get("1.0", "end")
+            win.destroy()
+            self._set_busy(True)
+
+            def work():
+                with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False, encoding="utf-8") as f:
+                    f.write(payload)
+                    path = f.name
+                try:
+                    found = self.run_extractor(["--text", path])
+                finally:
+                    try:
+                        os.unlink(path)
+                    except OSError:
+                        pass
+                self.root.after(0, lambda: self._finish_import(found, "粘贴文本"))
+
+            threading.Thread(target=work, daemon=True).start()
+
+        import_btn.configure(command=go)
 
     def add_account(self):
+        if self._busy:
+            return
         token = simpledialog.askstring("添加账号", "Token:", parent=self.root)
         if not token:
             return
         tenant = simpledialog.askstring("添加账号", "Tenant ID（可留空自动反查）:", parent=self.root) or ""
-        self.apply_found([{"label": "", "token": token.strip(), "tenantId": tenant.strip()}], "手动添加")
+        item = {"label": "", "token": token.strip(), "tenantId": tenant.strip()}
+        self._set_busy(True)
+        # Tenant 为空时 apply_found 会联网反查，放到后台再回界面线程应用
+        def work():
+            if not item["tenantId"]:
+                item["tenantId"] = (discover_tenants(item["token"]) or [""])[0]
+            self.root.after(0, lambda: self._finish_import([item], "手动添加"))
+        threading.Thread(target=work, daemon=True).start()
 
     def remove(self, acc):
         if acc in self.accounts:
@@ -717,7 +772,13 @@ class App:
         threading.Thread(target=work, daemon=True).start()
 
     def refresh_all(self):
-        for acc in self.accounts:
+        if self._busy:
+            return
+        self._set_busy(True)
+        threading.Thread(target=self._refresh_worker, daemon=True).start()
+
+    def _refresh_worker(self):
+        for acc in list(self.accounts):
             c, d = api(acc, "GET", "")
             if c == 200:
                 self.status[acc["id"]] = d
@@ -734,7 +795,12 @@ class App:
             if c == 200:
                 self.tenants[acc["id"]] = next(
                     (i for i in d.get("items", []) if i.get("id") == acc["tenantId"]), {})
-        self.render()
+
+        def done():
+            self.render()
+            self._set_busy(False)
+
+        self.root.after(0, done)
 
     def toggle_pause(self):
         self.paused = not self.paused

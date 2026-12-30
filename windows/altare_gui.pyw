@@ -400,7 +400,7 @@ class App:
         row = ttk.Frame(parent, padding=(6, 5))
         row.pack(fill="x", pady=2)
         state = self.state.get(acc["id"], "待启动")
-        color = {"运行中": "#2e7d32", "凭证失效": "#c62828", "重试中": "#ef6c00",
+        color = {"运行中": "#2e7d32", "凭证失效": "#c62828", "重试中": "#ef6c00", "服务忙重试中": "#ef6c00",
                  "今日已满": "#888", "已暂停": "#ef6c00", "启动中": "#ef6c00"}.get(state, "#999")
 
         p = self.profiles.get(acc["id"]) or self.profile_cache.get(acc["id"], {})
@@ -598,6 +598,7 @@ class App:
                 self.status[acc["id"]] = d
             self.root.after(0, self.render)
             ticks = 0
+            busy_wait = 30
             cap_reached = False
             while not ev.is_set():
                 acc_now = next((a for a in self.accounts if a["id"] == acc["id"]), acc)
@@ -638,12 +639,23 @@ class App:
                     self.state[acc_now["id"]] = "运行中"
 
                 code, _ = api(acc_now, "POST", "/afk/heartbeat")
+                wait = 30
                 if code == 200:
                     self.state[acc_now["id"]] = "运行中"
                     beats += 1
+                    busy_wait = 30
+                elif code == 429:
+                    wait = busy_wait
+                    busy_wait = min(int(busy_wait * 2), 300)
+                    self.state[acc_now["id"]] = "服务忙重试中"
                 elif code in (400, 404):
                     c2, _ = api(acc_now, "POST", "/afk/start", {})
-                    self.state[acc_now["id"]] = "运行中" if c2 in (200, 409) else "启动失败"
+                    if c2 == 429:
+                        wait = busy_wait
+                        busy_wait = min(int(busy_wait * 2), 300)
+                        self.state[acc_now["id"]] = "服务忙重试中"
+                    else:
+                        self.state[acc_now["id"]] = "运行中" if c2 in (200, 409) else "启动失败"
                 elif code in (401, 403):
                     self.state[acc_now["id"]] = "凭证失效"
                 else:
@@ -657,7 +669,7 @@ class App:
                     c, _ = api(acc_now, "POST", "/claim")
                     if c == 200:
                         messagebox.showinfo("Altare AFK", "已自动领取每日奖励")
-                time.sleep(30)
+                time.sleep(wait)
 
         threading.Thread(target=worker, daemon=True).start()
 
